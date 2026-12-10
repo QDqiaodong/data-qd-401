@@ -50,3 +50,71 @@ A concurrent settlement may briefly reply `{"status":"busy"}`; an unknown
 window id replies `error`. A settled window is closed, but the same window id
 can be re-queried for the identical result until the next successful
 `pair_open`.
+
+## Persistent journal and resumable archive handoff
+
+Starting with `--journal DIR --retain N` enables durable collection for 1 to
+8 registered probes; `N` is the per-probe quota of unacknowledged rows and
+must be in `[1, 512]`:
+
+```sh
+python3 -B clock.py --port 7700 --journal /var/lib/clock-journal --retain 64 left right
+```
+
+Restart with the same directory and the same device list and `--retain`.
+Every successful `capture` on a probe receives an independent, contiguous
+`seq` starting at 1 and is stored as `[seq, tick, time, generation]`; later
+`reload`s never rewrite old rows.  The row and the collection progress
+(last tick/time and the exact affine mapping plus generation) are committed
+atomically to `DIR/state.json` (`state.tmp` + fsync + rename) before the
+success reply, and a successful `reload` is persisted the same way and
+restored on restart.  Without `--journal` (and without `--retain`) the
+server keeps the original in-process behavior, including `pair_open` /
+`pair_finish`.
+
+Rows whose `seq` is beyond the probe's cumulative acknowledgement
+watermark count against its `N` slots.  A legal capture at the quota is
+refused with `{"error":"archive_full"}` and does not advance tick, time or
+seq; duplicate/non-advancing ticks keep their existing refusal, and the
+capture success receipt stays `{"time":...,"generation":...}`.
+
+All archive operations carry `device`; every operation except
+`export_open` also carries the ticket number `export`.
+
+- `export_open` — `{"op":"export_open","device":"left"}` replies
+  `{"export":1,"after":0,"last":64}`.  Ticket numbers are positive integers
+  unique and never reused inside the directory.  Each probe has at most one
+  unclosed ticket; the ticket fixes the view `(after, last]` at opening, so
+  captures that land afterwards never enter it.  Empty history reports
+  `{"after":0,"last":0}`.
+- `export_read` — `{"op":"export_read","device":"left","export":1,
+  "after":0,"limit":32}` reads the exclusive cursor `after` inside the
+  ticket's `[after,last]`, returns `{"rows":[[seq,tick,time,generation],
+  ...]}` in increasing `seq`, with `limit` in `[1,64]`.  The same page can be
+  read repeatedly; the cursor is client-supplied.
+- `export_ack` — `{"op":"export_ack","device":"left","export":1,
+  "through":32}` acknowledges the archive prefix through `through`, which
+  must lie in the ticket's `[after,last]`, and replies
+  `{"through":48}` with the cumulative (monotone) confirmed sequence.
+  Acknowledged prefixes immediately free quota, but rows inside an open
+  ticket stay readable until `export_close`; repeated or lower valid
+  acknowledgements never regress the watermark.
+- `export_close` — replies `{"closed":true}`; the ticket id is immediately
+  invalid and the unconfirmed rows are handed to the next ticket.  Open,
+  ack and close effects are durable once their success reply is sent.
+
+Rows are recycled from the snapshot once they are both acknowledged and not
+pinned by an open ticket, so `DIR` stays bounded by the quota/ticket window
+(a few kilobytes in the two-probe churn stress with `N=64`).
+
+### Test fault injection
+
+`--fault-fixture` enables per-request `_pause` hooks.  An `export_ack` with
+`"_pause":"before_commit"` emits one `CLOCK_PAUSED` line on stdout, flushes
+and blocks inside the durable commit before the acknowledgement is
+published; a `capture` with `"_pause":"after_commit"` does the same after the
+record and progress are committed but before the reply.  A parent can then
+send `SIGKILL` and restart with the same directory: the interrupted
+acknowledgement is discarded while the committed capture is recovered and
+its tick is rejected as a duplicate.
+
