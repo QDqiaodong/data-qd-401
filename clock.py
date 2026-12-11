@@ -11,15 +11,22 @@ survive restart.
 """
 
 import argparse
+import base64
 import json
 import os
+import queue
+import select
+import signal
+import socket
 import socketserver
+import struct
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 
 LIMIT = 1 << 50
 MAX_WINDOW_SAMPLES = 4096
@@ -27,6 +34,16 @@ JOURNAL_VERSION = 1
 MAX_JOURNAL_DEVICES = 8
 MAX_RETAIN = 512
 MAX_READ_LIMIT = 64
+
+# The original TCP reader uses ``readline(2049)`` and rejects a line whose
+# total length (including the trailing newline) exceeds 2048 bytes.  The handoff
+# data plane uses the same framing limit so "maximum length requests allowed
+# by the original protocol" keep the exact same boundary.
+MAX_REQUEST_LINE = 2048
+HANDOFF_READ_CHUNK = 65536
+WORKER_READY_TIMEOUT = 15.0
+MIGRATE_TIMEOUT = 20.0
+OLD_WORKER_EXIT_TIMEOUT = 3.0
 
 # Test-only fault injection switches.  They stay disabled unless the server
 # is started with ``--fault-fixture``; the per-request ``_pause`` field then
@@ -580,6 +597,67 @@ class Registry:
             self.clocks = {name: Clock() for name in devices}
         self.lock = Lock()
         self.pairs = PairManager()
+        # Optional pause hook used by the handoff candidate's trial run.  It is
+        # invoked after a legal capture has mutated clock/window state and the
+        # reply has been computed but before the reply reaches the probe.
+        self.trial_gate = None
+
+    def snapshot(self):
+        """Return a JSON-serializable, lock-consistent copy of all live state.
+
+        Used by the handoff supervisor to seed a fresh candidate subprocess
+        with the exact clocks, calibration generations and open pair window
+        of the current generation.
+        """
+        with self.lock:
+            window = self.pairs.current
+            pair_data = None
+            if window is not None:
+                pair_data = {
+                    'wid': window.wid,
+                    'left': window.left,
+                    'right': window.right,
+                    'end': window.end,
+                    'tolerance': window.tolerance,
+                    'samples': [list(window.samples[0]), list(window.samples[1])],
+                    'crossed': list(window.crossed),
+                    'state': window.state,
+                    'result': window.result,
+                }
+            return {
+                'devices': list(self.clocks.keys()),
+                'clocks': {name: clock.to_state() for name, clock in self.clocks.items()},
+                'next_window': self.pairs.next_window,
+                'pair': pair_data,
+            }
+
+    def restore_snapshot(self, data):
+        """Replace this registry's state with a :meth:`snapshot` payload."""
+        with self.lock:
+            self.clocks = {
+                name: Clock.from_state(state)
+                for name, state in data.get('clocks', {}).items()
+            }
+            manager = PairManager()
+            manager.next_window = int(data.get('next_window', 0))
+            raw_pair = data.get('pair')
+            if isinstance(raw_pair, dict):
+                raw_samples = raw_pair.get('samples', [[], []])
+                window = PairWindow(
+                    wid=int(raw_pair['wid']),
+                    left=raw_pair['left'],
+                    right=raw_pair['right'],
+                    end=int(raw_pair['end']),
+                    tolerance=int(raw_pair['tolerance']),
+                    samples=[[list(row) for row in raw_samples[0]],
+                             [list(row) for row in raw_samples[1]]],
+                    crossed=[bool(raw_pair.get('crossed', [False, False])[i])
+                             for i in range(2)],
+                    state=raw_pair.get('state', 'open'),
+                    result=raw_pair.get('result'),
+                )
+                manager.current = window
+            self.pairs = manager
 
     def apply(self, message):
         if not isinstance(message, dict):
@@ -643,7 +721,13 @@ class Registry:
                     window.samples[side].append([tick, time, generation])
                 elif side >= 0 and time > window.end:
                     window.crossed[side] = True
-                return {'time': time, 'generation': generation}
+                reply = {'time': time, 'generation': generation}
+                if self.trial_gate is not None:
+                    # Candidate trial point: state is already advanced and the
+                    # reply is computed; the gate emits the control trial line
+                    # and blocks until the candidate is killed.
+                    self.trial_gate(device, tick, reply)
+                return reply
 
             if op == 'reload':
                 result = clock.reload(message.get('expected'), message.get('anchors'))
@@ -680,6 +764,939 @@ class Server(socketserver.ThreadingTCPServer):
         super().__init__(('127.0.0.1', port), Connection)
 
 
+# ===========================================================================
+# Online generation handoff (--handoff PATH, journal-free mode only)
+#
+# The launched entry process (Supervisor) owns the TCP listening socket and
+# the line-JSON Unix control socket.  Every generation is a separate worker
+# subprocess running the same Registry/protocol code.  Accepted probe TCP
+# sockets are passed to the current worker with SCM_RIGHTS, so the probe data
+# path stays kernel-to-worker and the entry process never buffers traffic.
+#
+# A successful handoff migrates every live probe connection (including bytes
+# already read into the worker's small line buffer) to the candidate at a
+# per-connection safe point.  A pause handoff mirrors the first legal trial
+# capture to the candidate while the old worker keeps the authoritative
+# request deferred; killing the candidate makes the old worker apply and
+# answer that request exactly once.
+# ===========================================================================
+
+class FdChannel:
+    """A SOCK_STREAM socket carrying length-framed JSON metadata + bytes and,
+    for every frame, exactly one file descriptor via SCM_RIGHTS.
+
+    Frames look like ``[u32 meta_len][meta utf-8][u32 data_len][data]`` and
+    each ``send_frame`` attaches one fd.  The reader thread reassembles the
+    byte stream and pairs received fds FIFO with completed frames (the kernel
+    preserves send/ancillary ordering on a connected Unix stream socket).
+    """
+
+    def __init__(self, sock, on_frame=None):
+        self.sock = sock
+        self.on_frame = on_frame
+        self._buf = b''
+        self._fd_queue = []
+        self._send_lock = Lock()
+        self._thread = Thread(target=self._read_loop, name='fd-channel', daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def send_frame_full(self, meta, data=b'', fd=None):
+        if isinstance(meta, dict):
+            meta = dict(meta)
+            if fd is not None:
+                # Marks that this frame's stream position carries one SCM_RIGHTS
+                # fd, so the reader can pair the FIFO fd queue with frames even
+                # when several recvmsg calls batch data/ancillary messages.
+                meta['_f'] = 1
+            meta = json.dumps(meta, separators=(',', ':')).encode('utf-8')
+        elif isinstance(meta, (list,)):
+            meta = json.dumps(meta, separators=(',', ':')).encode('utf-8')
+        elif isinstance(meta, str):
+            meta = meta.encode('utf-8')
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        frame = struct.pack('>I', len(meta)) + meta + struct.pack('>I', len(data)) + data
+        anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack('i', fd))] if fd is not None else []
+        with self._send_lock:
+            self.sock.sendmsg([frame], anc)
+
+    def _read_loop(self):
+        while True:
+            try:
+                data, ancdata, _flags, _addr = self.sock.recvmsg(
+                    HANDOFF_READ_CHUNK, socket.CMSG_SPACE(4 * 256))
+            except OSError:
+                return
+            if not data:
+                return
+            for level, ctype, cdata in ancdata:
+                if level == socket.SOL_SOCKET and ctype == socket.SCM_RIGHTS:
+                    for offset in range(0, len(cdata), 4):
+                        self._fd_queue.append(struct.unpack('i', cdata[offset:offset + 4])[0])
+            self._buf += data
+            while True:
+                frame = self._pop_frame()
+                if frame is None:
+                    break
+                meta_bytes, payload = frame
+                try:
+                    meta = json.loads(meta_bytes.decode('utf-8'))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                carries_fd = isinstance(meta, dict) and meta.pop('_f', 0) == 1
+                fd = self._fd_queue.pop(0) if carries_fd and self._fd_queue else -1
+                if self.on_frame is not None:
+                    try:
+                        self.on_frame(meta, payload, fd)
+                    except Exception:  # a bad frame must not kill the reader
+                        pass
+
+    def _pop_frame(self):
+        buf = self._buf
+        if len(buf) < 4:
+            return None
+        meta_len = struct.unpack('>I', buf[:4])[0]
+        if meta_len > (1 << 20) or len(buf) < 4 + meta_len + 4:
+            return None
+        pos = 4 + meta_len
+        data_len = struct.unpack('>I', buf[pos:pos + 4])[0]
+        if data_len > (1 << 24) or len(buf) < pos + 4 + data_len:
+            return None
+        meta = bytes(buf[4:pos])
+        data = bytes(buf[pos + 4:pos + 4 + data_len])
+        self._buf = buf[pos + 4 + data_len:]
+        return meta, data
+
+
+class CtlChannel:
+    """JSON-lines channel over a Unix stream socket (control messages only)."""
+
+    def __init__(self, sock, on_message=None, on_eof=None):
+        self.sock = sock
+        self.on_message = on_message
+        self.on_eof = on_eof
+        self._buf = b''
+        self._write_lock = Lock()
+        self._thread = Thread(target=self._read_loop, name='ctl-channel', daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def send_json(self, message):
+        payload = (json.dumps(message, separators=(',', ':')) + '\n').encode('utf-8')
+        with self._write_lock:
+            self.sock.sendall(payload)
+
+    def _read_loop(self):
+        while True:
+            try:
+                chunk = self.sock.recv(HANDOFF_READ_CHUNK)
+            except OSError:
+                return
+            if not chunk:
+                if self.on_eof is not None:
+                    self.on_eof()
+                return
+            self._buf += chunk
+            while b'\n' in self._buf:
+                line, self._buf = self._buf.split(b'\n', 1)
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line.decode('utf-8'))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if self.on_message is not None:
+                    try:
+                        self.on_message(message)
+                    except Exception:
+                        pass
+
+
+def encode_line(line):
+    return base64.b64encode(line).decode('ascii')
+
+
+def decode_line(text):
+    return base64.b64decode(text.encode('ascii'))
+
+
+class WorkerSession:
+    """One probe TCP connection served inside a worker subprocess."""
+
+    def __init__(self, runtime, conn_id, sock, prefix=b''):
+        self.runtime = runtime
+        self.conn_id = conn_id
+        self.sock = sock
+        self.buf = bytearray(prefix)
+        self.migrate = Event()
+        self.handoff_done = Event()
+        self.thread = Thread(target=self.run, name=f'probe-conn-{conn_id}', daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _send_reply(self, result):
+        self.sock.sendall(json.dumps(result).encode('utf-8') + b'\n')
+
+    def _read_line(self):
+        """Return one framed request line (with newline), None on EOF, or
+        the sentinel ``MIGRATE`` when migration was requested."""
+        while b'\n' not in self.buf:
+            if self.migrate.is_set():
+                return MIGRATE
+            readable, _, _ = select.select([self.sock], [], [], 0.02)
+            if not readable:
+                continue
+            try:
+                chunk = self.sock.recv(HANDOFF_READ_CHUNK)
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            self.buf.extend(chunk)
+            if b'\n' not in self.buf and len(self.buf) > MAX_REQUEST_LINE:
+                return TOO_LONG
+        newline = self.buf.index(b'\n') + 1
+        line = bytes(self.buf[:newline])
+        del self.buf[:newline]
+        return line
+
+    def run(self):
+        try:
+            # Candidate connections are attached with their transferred line
+            # prefixes but stay gated until the entry re-syncs the final state
+            # snapshot and activates the generation.
+            self.runtime.activated.wait()
+            while True:
+                if self.migrate.is_set():
+                    self._handoff()
+                    return
+                line = self._read_line()
+                if line is None:
+                    return  # clean peer EOF
+                if line is MIGRATE:
+                    self._handoff()
+                    return
+                if line is TOO_LONG or len(line) > MAX_REQUEST_LINE or not line.endswith(b'\n'):
+                    try:
+                        self._send_reply({'error': 'invalid request size'})
+                    except OSError:
+                        pass
+                    return
+                try:
+                    message = json.loads(line)
+                    # Pause-handoff trial interception: the first legal-ish
+                    # capture after arming is mirrored to the candidate and
+                    # stays unapplied here until the candidate's fate is known.
+                    pending = self.runtime.intercept_trial(self, line, message)
+                    if pending is not None:
+                        pending['event'].wait(10.0)
+                        result = self.runtime.registry.apply(json.loads(line))
+                        self._send_reply(result)
+                        continue
+                    result = self.runtime.registry.apply(message)
+                except (ValueError, RecursionError) as error:
+                    result = {'error': str(error)}
+                try:
+                    self._send_reply(result)
+                except OSError:
+                    return
+        except OSError:
+            return
+        finally:
+            self.runtime.remove_session(self.conn_id, self)
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    def _handoff(self):
+        """Pass the live TCP fd plus any unconsumed bytes to the entry
+        process, which forwards both to the replacement worker."""
+        try:
+            self.runtime.fdchan.send_frame_full(
+                {'op': 'migrate_out', 'id': self.conn_id},
+                bytes(self.buf), self.sock.fileno())
+        except OSError:
+            pass
+        finally:
+            self.handoff_done.set()
+
+
+MIGRATE = object()
+TOO_LONG = object()
+
+
+class WorkerRuntime:
+    """Worker-side runtime: registry plus handed probe connections."""
+
+    def __init__(self, devices, ctl_fd, fd_fd, generation=0, auto_activate=False):
+        self.devices = list(devices)
+        self.generation = generation
+        self.registry = Registry(self.devices)
+        self.ctl_sock = socket.socket(fileno=ctl_fd)
+        self.fd_sock = socket.socket(fileno=fd_fd)
+        self.ctl = CtlChannel(self.ctl_sock, on_message=self.dispatch,
+                              on_eof=self._entry_gone)
+        self.fdchan = FdChannel(self.fd_sock, on_frame=self.on_fd_frame)
+        self.sessions = {}
+        self.sessions_lock = Lock()
+        self.migrating = False
+        self.trial_armed = False
+        self.trial_consumed = False
+        self.trial_pending = None
+        # The first generation serves immediately; replacement candidates are
+        # released only after the final state re-sync (see Supervisor).
+        self.activated = Event()
+        if auto_activate:
+            self.activated.set()
+        self._stop = Event()
+
+    def start(self):
+        self.ctl.start()
+        self.fdchan.start()
+        self.ctl.send_json({'op': 'ready', 'pid': os.getpid(), 'gen': self.generation})
+
+    def wait(self):
+        try:
+            while not self._stop.wait(3600):
+                pass
+        except KeyboardInterrupt:
+            pass
+
+    def _entry_gone(self):
+        # The entry process (and therefore the supervisor) died; its socket
+        # ends are closed.  Exit so no orphaned worker keeps probe fds.
+        os._exit(0)
+
+    def stop(self):
+        self._stop.set()
+
+    # ---- control messages from the entry ------------------------------
+
+    def dispatch(self, message):
+        op = message.get('op')
+        if op == 'snapshot':
+            self.ctl.send_json({'op': 'snapshot', 'req': message.get('req'),
+                                'data': self.registry.snapshot()})
+        elif op == 'load_snapshot':
+            self.registry.restore_snapshot(message.get('data') or {})
+            self.ctl.send_json({'op': 'snapshot_loaded'})
+        elif op == 'arm_trial':
+            self.trial_armed = True
+            self.trial_consumed = False
+            self.trial_pending = None
+        elif op == 'trial_request':
+            Thread(target=self.run_trial, args=(message.get('line_b64'),),
+                   name='trial-run', daemon=True).start()
+        elif op == 'trial_commit':
+            pending = self.trial_pending
+            if pending is not None:
+                pending['event'].set()
+            # The pause attempt is over (candidate retained or gone); later
+            # captures on this generation are ordinary requests again.
+            self.trial_armed = False
+            self.trial_consumed = False
+            self.trial_pending = None
+        elif op == 'migrate_all':
+            Thread(target=self.migrate_all, name='migrate-all', daemon=True).start()
+        elif op == 'activate':
+            self.activated.set()
+            self.ctl.send_json({'op': 'activated'})
+        elif op == 'exit':
+            self.ctl.send_json({'op': 'exiting'})
+            os._exit(0)
+
+    def intercept_trial(self, session, line, message):
+        if (self.trial_armed and not self.trial_consumed
+                and isinstance(message, dict) and message.get('op') == 'capture'):
+            event = Event()
+            pending = {'conn_id': session.conn_id, 'line': line, 'event': event}
+            self.trial_pending = pending
+            self.trial_consumed = True
+            self.ctl.send_json({'op': 'trial_forward', 'conn_id': session.conn_id,
+                                'line_b64': encode_line(line)})
+            return pending
+        return None
+
+    def run_trial(self, line_b64):
+        """Candidate-side speculative trial against the snapshot state."""
+        try:
+            line = decode_line(line_b64)
+            message = json.loads(line.decode('utf-8'))
+
+            def trial_gate(device, tick, result):
+                self.ctl.send_json({
+                    'op': 'trial', 'pid': os.getpid(),
+                    'device': device, 'tick': tick, 'result': result,
+                })
+                # Hold the sampled state and computed result until the entry
+                # has the control line out and the operator kills this
+                # candidate with SIGKILL.
+                while True:
+                    time.sleep(3600)
+
+            self.registry.trial_gate = trial_gate
+            result = self.registry.apply(message)
+            # A legal capture always blocks in the gate; reaching here means
+            # the request was refused.
+            self.ctl.send_json({'op': 'trial_refused', 'result': result})
+        except Exception as error:  # report and let the entry fall back
+            try:
+                self.ctl.send_json({'op': 'trial_error', 'error': str(error)})
+            except OSError:
+                pass
+
+    def migrate_all(self):
+        self.migrating = True
+        sessions = []
+        deadline = time.time() + MIGRATE_TIMEOUT
+        while time.time() < deadline:
+            with self.sessions_lock:
+                sessions = list(self.sessions.values())
+            for session in sessions:
+                session.migrate.set()
+            if sessions and all(session.handoff_done.is_set() for session in sessions):
+                break
+            if not sessions:
+                break
+            time.sleep(0.01)
+        # Ordered barrier on the SAME fd channel that carried every
+        # migrate_out frame: the entry's reader processes this marker only
+        # after forwarding all of them to the candidate.
+        self.fdchan.send_frame_full(
+            {'op': 'migrate_all_done', 'count': len(sessions)})
+
+    # ---- fd delivery from the entry -----------------------------------
+
+    def on_fd_frame(self, meta, data, fd):
+        op = meta.get('op')
+        cid = meta.get('id')
+        if op == 'attach':
+            self.attach_session(cid, fd, data)
+        elif op == 'migrate_out':
+            # Defensive: a freshly attached connection raced migrate_all and
+            # was flagged migrating; hand it straight back to the entry.
+            try:
+                self.fdchan.send_frame_full({'op': 'migrate_out', 'id': cid}, data, fd)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def attach_session(self, conn_id, fd, prefix):
+        with self.sessions_lock:
+            if self.migrating:
+                # Race with migrate_all: relay this fd back out immediately.
+                try:
+                    self.fdchan.send_frame_full(
+                        {'op': 'migrate_out', 'id': conn_id}, prefix, fd)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return
+            sock = socket.socket(fileno=fd)
+            session = WorkerSession(self, conn_id, sock, prefix)
+            self.sessions[conn_id] = session
+        session.start()
+
+    def remove_session(self, conn_id, session):
+        with self.sessions_lock:
+            if self.sessions.get(conn_id) is session:
+                del self.sessions[conn_id]
+
+
+def worker_main(args):
+    runtime = WorkerRuntime(args.devices, args.ctl_fd, args.fd_fd,
+                            generation=getattr(args, 'gen', 0) or 0,
+                            auto_activate=bool(getattr(args, 'initial', False)))
+    runtime.start()
+    runtime.wait()
+
+
+class WorkerHandle:
+    def __init__(self, generation, proc, ctl_sock, fd_sock):
+        self.generation = generation
+        self.proc = proc
+        self.pid = proc.pid
+        self.ctl_sock = ctl_sock
+        self.fd_sock = fd_sock
+        self.ctl = CtlChannel(ctl_sock)
+        self.fdchan = FdChannel(fd_sock)
+        self.ready_event = Event()
+        self.snapshot_event = Event()
+        self.snapshot_data = None
+        self.snapshot_loaded_event = Event()
+        self.migrate_done_event = Event()
+        self.activated_event = Event()
+        self.exit_event = Event()
+        self.exit_code = None
+        self.ctl.on_message = self._on_message
+        self._on_message_handler = None
+
+    def wire(self, on_message, on_fd_frame):
+        self._on_message_handler = on_message
+        self.ctl.on_message = on_message
+        self.fdchan.on_frame = on_fd_frame
+        self.ctl.start()
+        self.fdchan.start()
+
+    def _on_message(self, message):  # replaced by Supervisor wiring
+        pass
+
+    def request_snapshot(self, timeout=WORKER_READY_TIMEOUT):
+        req = f'snap-{time.time_ns()}'
+        self.snapshot_event.clear()
+        self.snapshot_data = None
+        self.ctl.send_json({'op': 'snapshot', 'req': req})
+        if not self.snapshot_event.wait(timeout):
+            raise TimeoutError('worker snapshot timed out')
+        return self.snapshot_data
+
+
+class HandoffAttempt:
+    def __init__(self, pause):
+        self.pause = pause
+        self.queue = queue.Queue()
+        self.candidate = None
+        self.done = Event()
+        self.outcome = None
+
+
+class Supervisor:
+    """Entry process: control socket, TCP listener and worker supervision."""
+
+    def __init__(self, args):
+        self.args = args
+        self.devices = list(args.devices)
+        self.handoff_path = args.handoff
+        self.port = args.port
+        self.stop_event = Event()
+        self.handoff_lock = Lock()
+        self.current_handoff = None
+        self.workers = {}
+        self.active = None
+        self.routing = None
+        self._conn_counter = 0
+        self._conn_lock = Lock()
+        self._next_generation = 0
+        self.tcp_sock = None
+        self.ctl_listen = None
+        self._threads = []
+
+    # ---- lifecycle -----------------------------------------------------
+
+    def start(self):
+        self._listen_tcp()
+        self._listen_control()
+        first = self.spawn_worker()
+        self.active = first
+        self.routing = first
+        if not first.ready_event.wait(WORKER_READY_TIMEOUT):
+            print('clock: initial worker failed to become ready', file=sys.stderr)
+            self.shutdown()
+            raise SystemExit(1)
+        Thread(target=self._tcp_accept_loop, name='tcp-accept', daemon=True).start()
+        Thread(target=self._control_accept_loop, name='ctl-accept', daemon=True).start()
+        try:
+            signal.signal(signal.SIGTERM, lambda *_: self.shutdown())
+            signal.signal(signal.SIGINT, lambda *_: self.shutdown())
+        except ValueError:
+            # Running inside a non-main thread (e.g. an in-process test);
+            # the supervisor still exits when its stop event is set.
+            pass
+
+    def serve_forever(self):
+        self.stop_event.wait()
+
+    def shutdown(self, *_):
+        if self.stop_event.is_set():
+            return
+        self.stop_event.set()
+        for handle in list(self.workers.values()):
+            try:
+                handle.proc.terminate()
+            except OSError:
+                pass
+        deadline = time.time() + OLD_WORKER_EXIT_TIMEOUT
+        for handle in list(self.workers.values()):
+            remaining = max(0.1, deadline - time.time())
+            if not handle.exit_event.wait(remaining):
+                try:
+                    handle.proc.kill()
+                except OSError:
+                    pass
+                handle.exit_event.wait(1.0)
+        for sock in (self.tcp_sock, self.ctl_listen):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        try:
+            if self.handoff_path and os.path.exists(self.handoff_path):
+                os.unlink(self.handoff_path)
+        except OSError:
+            pass
+
+    def _listen_tcp(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(('127.0.0.1', self.port))
+        sock.listen(128)
+        self.tcp_sock = sock
+
+    def _listen_control(self):
+        path = Path(self.handoff_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.unlink(str(path))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(str(path))
+        sock.listen(32)
+        self.ctl_listen = sock
+
+    # ---- worker process management ------------------------------------
+
+    def spawn_worker(self):
+        generation = self._next_generation
+        self._next_generation += 1
+        ctl_entry, ctl_child = socket.socketpair()
+        fd_entry, fd_child = socket.socketpair()
+        clock_path = os.path.abspath(__file__)
+        argv = [sys.executable, '-B', clock_path, '--worker',
+                '--ctl-fd', str(ctl_child.fileno()),
+                '--fd-fd', str(fd_child.fileno()),
+                '--gen', str(generation)]
+        if generation == 0:
+            argv.append('--initial')
+        argv += self.devices
+        if os.environ.get('CLOCK_HANDOFF_DEBUG'):
+            stdout = stderr = None
+            debug_log = Path(self.handoff_path).with_name(
+                f'{Path(self.handoff_path).name}.w{generation}.log')
+            self._debug_logs = getattr(self, '_debug_logs', [])
+            log_handle = open(debug_log, 'ab', buffering=0)
+            self._debug_logs.append(log_handle)
+            stdout = stderr = log_handle
+        else:
+            stdout = subprocess.DEVNULL
+            stderr = subprocess.DEVNULL
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+            pass_fds=(ctl_child.fileno(), fd_child.fileno()))
+        ctl_child.close()
+        fd_child.close()
+        handle = WorkerHandle(generation, proc, ctl_entry, fd_entry)
+        handle.wire(
+            on_message=lambda message, h=handle: self._on_worker_message(h, message),
+            on_fd_frame=lambda meta, data, fd, h=handle: self._on_worker_fd(h, meta, data, fd))
+        self.workers[generation] = handle
+        Thread(target=self._reap_worker, args=(handle,), name=f'reap-{generation}',
+               daemon=True).start()
+        return handle
+
+    def _reap_worker(self, handle):
+        code = handle.proc.wait()
+        handle.exit_code = code
+        handle.exit_event.set()
+        attempt = self.current_handoff
+        if attempt is not None and attempt.candidate is handle:
+            attempt.queue.put(('cand_exit', code))
+
+    def _next_conn_id(self):
+        with self._conn_lock:
+            self._conn_counter += 1
+            return self._conn_counter
+
+    # ---- TCP data plane (fd hand-off only; no traffic copying) --------
+
+    def _tcp_accept_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                conn, _addr = self.tcp_sock.accept()
+            except OSError:
+                return
+            conn_id = self._next_conn_id()
+            worker = self.routing
+            try:
+                worker.fdchan.send_frame_full(
+                    {'op': 'attach', 'id': conn_id}, b'', conn.fileno())
+            except OSError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                conn.close()  # entry's reference; the worker now owns a dup
+            except OSError:
+                pass
+
+    # ---- Unix control plane -------------------------------------------
+
+    def _control_accept_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                conn, _addr = self.ctl_listen.accept()
+            except OSError:
+                return
+            Thread(target=self._handle_control_connection, args=(conn,),
+                   name='ctl-client', daemon=True).start()
+
+    def _ctrl_write(self, stream, message):
+        stream.write(json.dumps(message, separators=(',', ':')).encode('utf-8') + b'\n')
+        stream.flush()
+
+    def _handle_control_connection(self, conn):
+        stream = conn.makefile('rwb')
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    return
+                try:
+                    message = json.loads(line.decode('utf-8'))
+                except (ValueError, UnicodeDecodeError):
+                    self._ctrl_write(stream, {'error': 'invalid JSON'})
+                    continue
+                if not isinstance(message, dict):
+                    self._ctrl_write(stream, {'error': 'expected request object'})
+                    continue
+                op = message.get('op')
+                if op == 'worker':
+                    self._ctrl_write(stream, {'pid': self.active.pid})
+                elif op == 'handoff':
+                    pause = message.get('pause', False)
+                    if type(pause) is not bool:
+                        self._ctrl_write(stream, {'error': 'pause must be a boolean'})
+                        continue
+                    if not self.handoff_lock.acquire(blocking=False):
+                        self._ctrl_write(stream, {'error': 'handoff already in progress'})
+                        continue
+                    try:
+                        self._run_handoff(stream, pause)
+                    except Exception as error:  # never leave the control conn dead
+                        try:
+                            self._ctrl_write(stream, {'error': f'handoff failed: {error}'})
+                        except OSError:
+                            pass
+                    finally:
+                        self.current_handoff = None
+                        self.handoff_lock.release()
+                else:
+                    self._ctrl_write(stream, {'error': 'unknown control operation'})
+        except (OSError, ValueError):
+            return
+        finally:
+            try:
+                stream.close()
+                conn.close()
+            except OSError:
+                pass
+
+    # ---- handoff state machine ----------------------------------------
+
+    def _run_handoff(self, stream, pause):
+        attempt = HandoffAttempt(pause)
+        self.current_handoff = attempt
+        old = self.active
+
+        candidate = self.spawn_worker()
+        attempt.candidate = candidate
+        if not candidate.ready_event.wait(WORKER_READY_TIMEOUT):
+            self._ctrl_write(stream, {'status': 'retained', 'pid': old.pid})
+            return
+        try:
+            snapshot = old.request_snapshot()
+        except TimeoutError:
+            self._ctrl_write(stream, {'status': 'retained', 'pid': old.pid})
+            return
+        candidate.ctl.send_json({'op': 'load_snapshot', 'data': snapshot})
+        if not candidate.snapshot_loaded_event.wait(WORKER_READY_TIMEOUT):
+            self._ctrl_write(stream, {'status': 'retained', 'pid': old.pid})
+            return
+
+        if pause:
+            old.ctl.send_json({'op': 'arm_trial'})
+            self._ctrl_write(stream, {'status': 'ready', 'pid': candidate.pid})
+            self._run_pause_handoff(stream, attempt, old, candidate)
+        else:
+            self._ctrl_write(stream, {'status': 'ready', 'pid': candidate.pid})
+            self._run_active_handoff(stream, attempt, old, candidate)
+        attempt.done.set()
+
+    def _run_pause_handoff(self, stream, attempt, old, candidate):
+        # Wait for the candidate's trial event (or its early death).
+        trial = None
+        deadline = time.time() + 60
+        while trial is None and time.time() < deadline:
+            try:
+                kind, payload = attempt.queue.get(timeout=0.2)
+            except queue.Empty:
+                if candidate.exit_event.is_set():
+                    break
+                continue
+            if kind == 'trial':
+                trial = payload
+                self._ctrl_write(stream, {
+                    'status': 'trial', 'pid': candidate.pid,
+                    'device': payload.get('device'),
+                    'tick': payload.get('tick'),
+                    'result': payload.get('result'),
+                })
+            elif kind in ('trial_refused', 'trial_error'):
+                # Legal-flow only in the acceptance; fall back to committing the
+                # deferred request in the old generation.
+                old.ctl.send_json({'op': 'trial_commit'})
+            elif kind == 'cand_exit':
+                break
+
+        # The operator externally SIGKILLs the paused candidate.
+        candidate.exit_event.wait()
+        self._ctrl_write(stream, {'status': 'retained', 'pid': old.pid})
+        # Let the old worker apply the deferred trial exactly once and answer
+        # the original probe connection.
+        old.ctl.send_json({'op': 'trial_commit'})
+        attempt.outcome = 'retained'
+
+    def _run_active_handoff(self, stream, attempt, old, candidate):
+        # New connections accepted from now on go straight to the candidate.
+        self.routing = candidate
+        old.migrate_done_event.clear()
+        old.ctl.send_json({'op': 'migrate_all'})
+        if not old.migrate_done_event.wait(MIGRATE_TIMEOUT + 5):
+            # Migration did not complete; keep the old generation authoritative.
+            self.routing = old
+            self._ctrl_write(stream, {'status': 'retained', 'pid': old.pid})
+            attempt.outcome = 'retained'
+            return
+
+        # The ordered fd-channel barrier guarantees every migrated fd and
+        # line prefix has been forwarded to the candidate.  Take a FINAL
+        # snapshot of the old generation at this quiescent boundary so state
+        # processed after the early ready snapshot is not lost, then re-seed
+        # and release the candidate's gated connection threads.
+        try:
+            final_snapshot = old.request_snapshot()
+        except TimeoutError:
+            self.routing = old
+            self._ctrl_write(stream, {'status': 'retained', 'pid': old.pid})
+            attempt.outcome = 'retained'
+            return
+        candidate.snapshot_loaded_event.clear()
+        candidate.ctl.send_json({'op': 'load_snapshot', 'data': final_snapshot})
+        if not candidate.snapshot_loaded_event.wait(WORKER_READY_TIMEOUT):
+            self.routing = old
+            self._ctrl_write(stream, {'status': 'retained', 'pid': old.pid})
+            attempt.outcome = 'retained'
+            return
+        candidate.activated_event.clear()
+        candidate.ctl.send_json({'op': 'activate'})
+        if not candidate.activated_event.wait(WORKER_READY_TIMEOUT):
+            self.routing = old
+            self._ctrl_write(stream, {'status': 'retained', 'pid': old.pid})
+            attempt.outcome = 'retained'
+            return
+
+        self.active = candidate
+        self.routing = candidate
+        self._ctrl_write(stream, {'status': 'active', 'pid': candidate.pid})
+        attempt.outcome = 'active'
+
+        old.ctl.send_json({'op': 'exit'})
+        if not old.exit_event.wait(OLD_WORKER_EXIT_TIMEOUT):
+            try:
+                old.proc.kill()
+            except OSError:
+                pass
+            old.exit_event.wait(2.0)
+        # The old generation is gone; drop its entry-side channel ends.
+        self._close_handle_channels(old)
+
+    def _close_handle_channels(self, handle):
+        for sock in (handle.ctl_sock, handle.fd_sock):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    # ---- worker message / fd routing ----------------------------------
+
+    def _on_worker_message(self, handle, message):
+        op = message.get('op')
+        if op == 'ready':
+            handle.ready_event.set()
+        elif op == 'snapshot':
+            handle.snapshot_data = message.get('data')
+            handle.snapshot_event.set()
+        elif op == 'snapshot_loaded':
+            handle.snapshot_loaded_event.set()
+        elif op == 'activated':
+            handle.activated_event.set()
+        elif op == 'migrate_all_done':
+            # The migration barrier travels on the fd channel for ordering;
+            # a ctl copy is ignored if it ever appears.
+            pass
+        elif op == 'trial_forward':
+            attempt = self.current_handoff
+            if attempt is not None and attempt.pause and attempt.candidate is not None:
+                attempt.candidate.ctl.send_json({
+                    'op': 'trial_request',
+                    'line_b64': message.get('line_b64'),
+                })
+        elif op in ('trial', 'trial_refused', 'trial_error'):
+            attempt = self.current_handoff
+            if attempt is not None:
+                attempt.queue.put((op, message))
+        # 'exiting' and any unknown messages are ignored.
+
+    def _on_worker_fd(self, handle, meta, data, fd):
+        # Ordered barrier marker sent by the outgoing worker after every
+        # migrate_out frame has been written to this same channel.
+        if meta.get('op') == 'migrate_all_done':
+            handle.migrate_done_event.set()
+            return
+        # Frames from a worker are connection-migration hand-offs (the worker
+        # is the outgoing generation).  Forward the fd and its pending line
+        # prefix to the incoming candidate.
+        if meta.get('op') == 'migrate_out':
+            attempt = self.current_handoff
+            target = attempt.candidate if attempt is not None else None
+            if target is not None and target is not handle:
+                try:
+                    target.fdchan.send_frame_full(
+                        {'op': 'attach', 'id': meta.get('id')}, data, fd)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def run_handoff_supervisor(args):
+    supervisor = Supervisor(args)
+    supervisor.start()
+    try:
+        supervisor.serve_forever()
+    finally:
+        supervisor.shutdown()
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description='Persistent live clock collector')
     parser.add_argument('--port', type=int, default=7700)
@@ -689,6 +1706,15 @@ def build_parser():
                         help='per-probe quota of unacknowledged rows, 1..512')
     parser.add_argument('--fault-fixture', action='store_true',
                         help='test-only: enable _pause crash hooks')
+    parser.add_argument('--handoff', default=None,
+                        help='Unix stream socket PATH for online generation handoff '
+                             '(journal-free mode only)')
+    # Internal worker-process entry used by --handoff supervisors.
+    parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--ctl-fd', type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--fd-fd', type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--gen', type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument('--initial', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('devices', nargs='+', help='registered probe names')
     return parser
 
@@ -698,6 +1724,18 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     FAULT_ENABLED = bool(args.fault_fixture)
+
+    if args.worker:
+        if args.ctl_fd is None or args.fd_fd is None:
+            parser.error('--worker requires --ctl-fd and --fd-fd')
+        worker_main(args)
+        return
+
+    if args.handoff is not None:
+        if args.journal is not None or args.retain is not None:
+            parser.error('--handoff is only supported in the in-process (no --journal) mode')
+        run_handoff_supervisor(args)
+        return
 
     journal = None
     if args.journal is not None or args.retain is not None:

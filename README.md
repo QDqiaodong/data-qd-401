@@ -118,3 +118,51 @@ send `SIGKILL` and restart with the same directory: the interrupted
 acknowledgement is discarded while the committed capture is recovered and
 its tick is rejected as a duplicate.
 
+## Online generation handoff (`--handoff PATH`)
+
+Without `--journal`, the server can run under a small supervisor that keeps
+the entry process online while replacing the service subprocess that owns
+the in-memory clocks and pair windows.  The probe TCP port and every existing
+connection stay the same; probes never reconnect.
+
+```sh
+python3 -B clock.py --port 7700 --handoff /run/clock/handoff.sock left right
+```
+
+`PATH` is a local Unix stream socket with newline-delimited JSON control
+messages.  The entry process is the only long-lived supervisor; the first
+generation and every candidate are separate `clock.py --worker` subprocesses
+that receive accepted TCP sockets (and, at switch time, migrated connection
+fds plus any unconsumed line bytes) over `SCM_RIGHTS`.
+
+Control protocol:
+
+- `{"op":"worker"}` replies `{"pid":<current active worker PID>}`.
+- `{"op":"handoff","pause":false}` starts one replacement.  The initiating
+  control connection receives, in order,
+  `{"status":"ready","pid":<candidate PID>}` and the terminal
+  `{"status":"active","pid":<new worker PID>}`.  All live probe connections
+  (including half-lines and pipelined complete requests) are migrated at
+  per-connection line boundaries after a final state snapshot; the old
+  worker exits within 3 seconds of the `active` report.
+- `{"op":"handoff","pause":true}` starts a trial replacement.  After `ready`,
+  the candidate speculatively samples the first legal trial capture against
+  a snapshot of the current clocks/window and, at the point after its state
+  advanced but before any result reaches the probe, emits
+  `{"status":"trial","pid":<candidate PID>,"device":<probe>,"tick":<tick>,
+  "result":<capture result>}` on the same control connection and waits to be
+  killed.  Sending `SIGKILL` to the candidate makes the supervisor report
+  `{"status":"retained","pid":<old worker PID>}`; the old worker then applies
+  the deferred trial exactly once and answers the original probe connection
+  within 3 seconds.  The speculative candidate state is discarded.
+- Only one handoff runs at a time: a concurrent `handoff` on another control
+  connection receives `{"error":"handoff already in progress"}` while the
+  original attempt continues.
+
+The ordinary line-JSON TCP protocol (`capture`, `reload`, `pair_open`,
+`pair_finish`) is unchanged, including calibration generations, per-side
+sample limits and the single open window.  Replies stay line-for-line and
+in order on each connection across a switch; a partial line at the boundary
+is carried with the connection and completed after the switch.  `--handoff`
+is mutually exclusive with `--journal`/`--retain`; plain startup and the
+persistent archive interface are unaffected.
