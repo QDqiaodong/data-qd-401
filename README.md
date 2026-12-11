@@ -66,17 +66,83 @@ Every successful `capture` on a probe receives an independent, contiguous
 `seq` starting at 1 and is stored as `[seq, tick, time, generation]`; later
 `reload`s never rewrite old rows.  The row and the collection progress
 (last tick/time and the exact affine mapping plus generation) are committed
-atomically to `DIR/state.json` (`state.tmp` + fsync + rename) before the
-success reply, and a successful `reload` is persisted the same way and
-restored on restart.  Without `--journal` (and without `--retain`) the
-server keeps the original in-process behavior, including `pair_open` /
-`pair_finish`.
+atomically before the success reply (an fsynced append-only log record
+under `DIR/journal.log`, folded into the `state.tmp` + fsync + rename
+`DIR/state.json` snapshot on startup and whenever the log grows), and a
+successful `reload` is persisted the same way and restored on restart.
+Without `--journal` (and without `--retain`) the server keeps the original
+in-process behavior, including `pair_open` / `pair_finish`.
 
 Rows whose `seq` is beyond the probe's cumulative acknowledgement
 watermark count against its `N` slots.  A legal capture at the quota is
 refused with `{"error":"archive_full"}` and does not advance tick, time or
 seq; duplicate/non-advancing ticks keep their existing refusal, and the
 capture success receipt stays `{"time":...,"generation":...}`.
+
+### Whole-frame collection
+
+One hardware trigger produces readings from several probes.  Journal mode
+therefore accepts an atomic multi-probe capture:
+
+```json
+{"op":"frame_capture","samples":[["left",100],["right",100]],"_pause":"after_commit"}
+```
+
+`samples` is 2 to 8 `[device, tick]` pairs; every device must be registered,
+distinct, and each tick is validated against that probe's current mapping,
+progress and `--retain` quota exactly like a single `capture` (ticks inside
+one frame are applied in request order per probe, so several samples of the
+same probe would still chain — the protocol requires distinct probes).  If
+*any* member is illegal (or any probe lacks a quota slot) nothing is
+applied: no probe advances tick, time or `seq`.  A fully legal frame that
+merely overflows a probe's quota replies `{"error":"archive_full"}`.  A
+successful frame replies
+
+```json
+{"frame":1,"rows":[["left",7,100,100,0],["right",3,100,100,0]]}
+```
+
+with rows in request order, each `seq` drawn from the same per-probe
+contiguous counter used by single `capture`s.  Frame numbers are positive,
+increase inside the directory and are never reused.  The whole frame is
+durably committed before the success reply, so a later `reload` never
+rewrites its rows; each member's `[tick,time,generation]` is frozen at
+capture time.
+
+Frame-boundary rules for the archive:
+
+- `export_open` only covers a probe's independent samples that precede the
+  probe's earliest unarchived frame member; it may therefore report an empty
+  ticket (`after == last`).  Already-open tickets keep their fixed range and
+  remain readable, re-readable, acknowledgeable and closeable.
+- `frame_next` returns `{"frame":F,"rows":[...]}` for the smallest frame
+  whose every member has all earlier samples (for that probe) archived, or
+  `{"frame":null}` when none is deliverable.  Rows are
+  `[device,seq,tick,time,generation]` in the original request order.
+- `frame_ack` — `{"op":"frame_ack","frame":1}` replies `{"acked":true}`
+  once the frame is deliverable, advancing every member's acknowledgement
+  watermark and freeing its quota immediately; independent samples that
+  follow the frame become deliverable through the ordinary `export_*`
+  interface afterwards.  Invalid requests, unknown or already acknowledged
+  frames, and not-yet-deliverable frames reply `error` with the state
+  unchanged.
+
+Existing directories (v1 snapshots, open tickets) load unchanged and resume.
+Ordinary sampling, calibration, pairing and the journal-free handoff keep
+their existing behavior.
+
+### Test fault injection
+
+`--fault-fixture` enables per-request `_pause` hooks.  An `export_ack` (or
+`frame_ack`) with `"_pause":"before_commit"` emits one `CLOCK_PAUSED` line on
+stdout, flushes and blocks inside the durable commit before the
+acknowledgement is published; a `capture` or `frame_capture` with
+`"_pause":"after_commit"` does the same after the record and progress are
+committed but before the reply.  A parent can then send `SIGKILL` and restart
+with the same directory: the interrupted acknowledgement is discarded while
+the committed capture (or whole frame) is recovered, a killed `frame_ack`
+leaves the frame claimable intact, and re-sending the same frame samples is
+refused so no new rows appear.
 
 All archive operations carry `device`; every operation except
 `export_open` also carries the ticket number `export`.
@@ -106,17 +172,6 @@ All archive operations carry `device`; every operation except
 Rows are recycled from the snapshot once they are both acknowledged and not
 pinned by an open ticket, so `DIR` stays bounded by the quota/ticket window
 (a few kilobytes in the two-probe churn stress with `N=64`).
-
-### Test fault injection
-
-`--fault-fixture` enables per-request `_pause` hooks.  An `export_ack` with
-`"_pause":"before_commit"` emits one `CLOCK_PAUSED` line on stdout, flushes
-and blocks inside the durable commit before the acknowledgement is
-published; a `capture` with `"_pause":"after_commit"` does the same after the
-record and progress are committed but before the reply.  A parent can then
-send `SIGKILL` and restart with the same directory: the interrupted
-acknowledgement is discarded while the committed capture is recovered and
-its tick is rejected as a duplicate.
 
 ## Online generation handoff (`--handoff PATH`)
 

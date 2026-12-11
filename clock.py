@@ -30,10 +30,11 @@ from threading import Event, Lock, Thread
 
 LIMIT = 1 << 50
 MAX_WINDOW_SAMPLES = 4096
-JOURNAL_VERSION = 1
+JOURNAL_VERSION = 2
 MAX_JOURNAL_DEVICES = 8
 MAX_RETAIN = 512
 MAX_READ_LIMIT = 64
+MAX_FRAME_MEMBERS = 8
 
 # The original TCP reader uses ``readline(2049)`` and rejects a line whose
 # total length (including the trailing newline) exceeds 2048 bytes.  The handoff
@@ -348,35 +349,43 @@ class JournalConfigError(RuntimeError):
 
 
 class Journal:
-    """Directory-backed journal with atomic whole-state snapshots.
+    """Directory-backed journal with an append-only durable log.
 
-    Every mutation is published by writing ``state.tmp``, fsyncing it and
-    atomically renaming it over ``state.json``; a kill at any point therefore
-    leaves a complete previous or new snapshot, never a torn one.  The state
-    is compacted on acknowledgement/close so the directory stays bounded
-    (well under the two-megabyte handoff budget) regardless of total run
-    length.
+    Mutations are published by appending a two-line record (``{"n":N,"m":...}``
+    followed by ``{"n":N,"c":1}``) to ``journal.log`` and fsyncing it.  A
+    record without its commit line is ignored after a crash, which gives the
+    fault hooks an exact "durable but not published" window without rewriting
+    the whole state.  The log is folded into ``state.json`` (via ``state.tmp``
+    + fsync + rename) on startup and whenever it grows past
+    :attr:`COMPACT_BYTES`.  Old v1/v2 snapshots remain loadable.
     """
 
     STATE_FILE = 'state.json'
     TMP_FILE = 'state.tmp'
+    LOG_FILE = 'journal.log'
+    COMPACT_BYTES = 1 << 20
 
     def __init__(self, directory, devices, retain):
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.dir / self.STATE_FILE
         self.tmp_path = self.dir / self.TMP_FILE
+        self.log_path = self.dir / self.LOG_FILE
         # A process killed inside the rename commit can only leave this temp
         # file behind; the published state.json is always the last complete
         # snapshot.
-        try:
-            self.tmp_path.unlink()
-        except FileNotFoundError:
-            pass
+        for stale in (self.tmp_path,):
+            try:
+                stale.unlink()
+            except FileNotFoundError:
+                pass
 
         self.retain = retain
         self.devices = list(devices)
         self.next_ticket = 1
+        self.next_frame = 1
+        self.frames = {}
+        self.log_seq = 0
         self.devs = {name: DeviceJournal(name=name) for name in self.devices}
 
         if self.state_path.exists():
@@ -384,6 +393,10 @@ class Journal:
         else:
             # Publish the agreed configuration before serving any request.
             self.save()
+        self._replay_log()
+        # Fold replayed records (and any stale temp/partial log bytes) into a
+        # fresh snapshot before serving.
+        self.save()
 
     # ---- serialization -------------------------------------------------
 
@@ -402,6 +415,10 @@ class Journal:
             'retain': self.retain,
             'devices': self.devices,
             'next_ticket': self.next_ticket,
+            'next_frame': self.next_frame,
+            'frames': {str(fid): [[d, s] for d, s in members]
+                       for fid, members in self.frames.items()},
+            'log_seq': self.log_seq,
             'devs': {name: self._device_state(dev) for name, dev in self.devs.items()},
         }
 
@@ -412,7 +429,7 @@ class Journal:
         except (OSError, ValueError) as error:
             raise JournalConfigError(f'cannot read journal state {self.state_path}: {error}')
 
-        if data.get('version') != JOURNAL_VERSION:
+        if data.get('version') not in (1, 2):
             raise JournalConfigError('unsupported journal version')
         if data.get('retain') != self.retain or list(data.get('devices', [])) != self.devices:
             raise JournalConfigError(
@@ -420,6 +437,15 @@ class Journal:
                 'restart with the same directory and configuration'
             )
         self.next_ticket = int(data.get('next_ticket', 1))
+        self.next_frame = int(data.get('next_frame', 1))
+        self.log_seq = int(data.get('log_seq', 0))
+        raw_frames = data.get('frames', {})
+        if not isinstance(raw_frames, dict):
+            raise JournalConfigError('invalid persisted frames')
+        for fid, members in raw_frames.items():
+            if not isinstance(members, list):
+                raise JournalConfigError('invalid persisted frame members')
+            self.frames[int(fid)] = [[str(d), int(s)] for d, s in members]
         raw_devs = data.get('devs', {})
         for name in self.devices:
             raw = raw_devs.get(name)
@@ -446,20 +472,93 @@ class Journal:
                         for row in rows]
             dev.clock = Clock.from_state(raw.get('clock', {}))
 
+    def _replay_log(self):
+        try:
+            raw = self.log_path.read_bytes()
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise JournalConfigError(f'cannot read journal log {self.log_path}: {error}')
+        pending = {}
+        for line in raw.split(b'\n'):
+            if not line:
+                continue
+            try:
+                record = json.loads(line.decode('utf-8'))
+            except (ValueError, UnicodeDecodeError):
+                continue  # torn tail from a killed append
+            if not isinstance(record, dict):
+                continue
+            if 'm' in record:
+                pending[record.get('n')] = record['m']
+            elif record.get('c') and record.get('n') in pending:
+                number = record.get('n')
+                mutation = pending.pop(number)
+                if type(number) is int and number > self.log_seq:
+                    try:
+                        self._apply_mutation(mutation)
+                    except (ValueError, KeyError, TypeError, IndexError) as error:
+                        raise JournalConfigError(f'invalid journal log record: {error}')
+                    self.log_seq = number
+
+    def _apply_mutation(self, mutation):
+        op = mutation[0]
+        if op == 'c':
+            _, name, seq, tick, time, generation = mutation
+            dev = self.devs[name]
+            dev.seq = seq
+            dev.rows.append([seq, tick, time, generation])
+            dev.clock.last_tick, dev.clock.last_time = tick, time
+        elif op == 'r':
+            _, name, state = mutation
+            self.devs[name].clock = Clock.from_state(state)
+        elif op == 'o':
+            _, name, ticket_id, after, last, next_ticket = mutation
+            self.devs[name].ticket = {'id': ticket_id, 'after': after, 'last': last}
+            self.next_ticket = next_ticket
+        elif op == 'a':
+            _, name, through = mutation
+            dev = self.devs[name]
+            dev.ack = max(dev.ack, through)
+            self._compact(dev)
+        elif op == 'x':
+            _, name = mutation
+            dev = self.devs[name]
+            dev.ticket = None
+            self._compact(dev)
+        elif op == 'f':
+            _, frame_id, rows, next_frame = mutation
+            members = []
+            for name, seq, tick, time, generation in rows:
+                dev = self.devs[name]
+                dev.seq = seq
+                dev.rows.append([seq, tick, time, generation])
+                dev.clock.last_tick, dev.clock.last_time = tick, time
+                members.append([name, seq])
+            self.frames[frame_id] = members
+            self.next_frame = next_frame
+        elif op == 'k':
+            _, frame_id, acks = mutation
+            for name, seq in acks.items():
+                dev = self.devs[name]
+                dev.ack = max(dev.ack, seq)
+                self._compact(dev)
+            self.frames.pop(frame_id, None)
+        else:
+            raise ValueError(f'unknown journal mutation {op!r}')
+
     def save(self, pre_replace=None):
-        """Durably publish the current state.
+        """Durably publish the current state as a snapshot.
 
         ``pre_replace`` runs after the temp snapshot is fully written and
-        fsynced but before the atomic rename; the ack fault hook uses this
-        window so a SIGKILL discards the in-flight confirmation.
+        fsynced but before the atomic rename.  Once the rename is durable the
+        append-only log (whose records are all included in this snapshot) is
+        truncated.
         """
         payload = json.dumps(self.serialize(), separators=(',', ':')).encode('utf-8')
         fd = os.open(str(self.tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         try:
-            view = memoryview(payload)
-            while view:
-                written = os.write(fd, view)
-                view = view[written:]
+            self._write_all(fd, payload)
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -467,6 +566,65 @@ class Journal:
             pre_replace()
         os.replace(str(self.tmp_path), str(self.state_path))
         self._fsync_directory()
+        self._truncate_log()
+
+    @staticmethod
+    def _write_all(fd, payload):
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+
+    def _truncate_log(self):
+        try:
+            fd = os.open(str(self.log_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+        self._fsync_directory()
+
+    def _commit_mutation(self, mutation, pause_flag=None, pause_point=None,
+                         after_commit_flag=None):
+        """Append a mutation and durably publish it.
+
+        The pending line is written first; ``pause_point`` is the exact
+        not-yet-published fault window.  Only after the commit line is fsynced
+        does the mutation become effective.  ``after_commit_flag`` pauses
+        after that durability point but before the caller sends its reply.
+        """
+        number = self.log_seq + 1
+        pending = (json.dumps({'n': number, 'm': mutation}, separators=(',', ':'))
+                   + '\n').encode('utf-8')
+        commit = (json.dumps({'n': number, 'c': 1}, separators=(',', ':'))
+                  + '\n').encode('utf-8')
+        fd = os.open(str(self.log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            self._write_all(fd, pending)
+            if pause_point is not None:
+                fault_hook(pause_flag, pause_point)
+            self._write_all(fd, commit)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self.log_seq = number
+        if after_commit_flag is not None:
+            # Durable (fsynced) but the success reply is not out yet; a SIGKILL
+            # here must leave the mutation recovered on restart.
+            fault_hook(after_commit_flag, 'after_commit')
+        self._maybe_compact()
+
+    def _maybe_compact(self):
+        try:
+            size = self.log_path.stat().st_size
+        except OSError:
+            return
+        if size > self.COMPACT_BYTES:
+            self.save()
 
     def _fsync_directory(self):
         try:
@@ -493,11 +651,13 @@ class Journal:
         dev.seq += 1
         row = [dev.seq, tick, time, generation]
         dev.rows.append(row)
-        self.save()
-        # Recoverable (renamed + fsynced) but the success reply is not out
-        # yet; a SIGKILL here must leave the sample and progress restored.
-        fault_hook(pause_flag, 'after_commit')
+        self._commit_mutation(
+            ['c', device, dev.seq, tick, time, generation],
+            after_commit_flag=pause_flag)
         return row
+
+    def record_reload(self, device, clock):
+        self._commit_mutation(['r', device, clock.to_state()])
 
     def persist(self):
         self.save()
@@ -527,15 +687,33 @@ class Journal:
                 kept.append(row)
         dev.rows = kept
 
+    def _first_unarchived_frame_seq(self, device):
+        """Smallest stored (unacknowledged) frame-member seq for ``device``."""
+        best = None
+        for members in self.frames.values():
+            for name, seq in members:
+                if name == device and (best is None or seq < best):
+                    best = seq
+        return best
+
     def export_open(self, device):
         dev = self.devs[device]
         if dev.ticket is not None:
             raise ValueError('an export ticket is already open for this device')
+        # The ticket only covers independent samples that precede the probe's
+        # earliest unarchived whole-frame member, so a ticket can never
+        # acknowledge past a frame that is still waiting for ``frame_ack``.
+        last = dev.seq
+        boundary = self._first_unarchived_frame_seq(device)
+        if boundary is not None:
+            last = min(last, boundary - 1)
+        last = max(last, dev.ack)
         ticket_id = self.next_ticket
         self.next_ticket += 1
-        dev.ticket = {'id': ticket_id, 'after': dev.ack, 'last': dev.seq}
-        self.save()
-        return {'export': ticket_id, 'after': dev.ack, 'last': dev.seq}
+        dev.ticket = {'id': ticket_id, 'after': dev.ack, 'last': last}
+        self._commit_mutation(
+            ['o', device, ticket_id, dev.ack, last, self.next_ticket])
+        return {'export': ticket_id, 'after': dev.ack, 'last': last}
 
     def export_read(self, device, message):
         ticket = self._ticket_for(device, message.get('export'))
@@ -574,16 +752,123 @@ class Journal:
         new_ack = max(dev.ack, through)
         dev.ack = new_ack
         self._compact(dev)
-        self.save(pre_replace=lambda: fault_hook(message.get('_pause'), 'before_commit'))
+        self._commit_mutation(
+            ['a', device, new_ack],
+            pause_flag=message.get('_pause'), pause_point='before_commit')
         return {'through': new_ack}
 
     def export_close(self, device, message):
-        ticket = self._ticket_for(device, message.get('export'))
+        self._ticket_for(device, message.get('export'))
         dev = self.devs[device]
         dev.ticket = None  # the id is invalid immediately and never reused
         self._compact(dev)
-        self.save()
+        self._commit_mutation(['x', device])
         return {'closed': True}
+
+    # ---- whole-frame collection ----------------------------------------
+
+    def frame_plan(self, members):
+        """Validate a whole-frame request without mutating any probe.
+
+        ``members`` is the already-validated list of ``(device, tick)`` in
+        request order.  Every member must be legal against its probe's current
+        mapping/progress, and the request must fit every probe's quota.  A
+        probe appearing more than once is checked against its own planned
+        progress so the check matches the eventual commit.
+        """
+        planned = {}
+        counts = {}
+        for device, tick in members:
+            dev = self.devs[device]
+            counts[device] = counts.get(device, 0) + 1
+            clock = planned.get(device)
+            if clock is None:
+                clock = Clock.from_state(dev.clock.to_state())
+                planned[device] = clock
+            tick, time = clock.plan(tick)
+            clock.commit(tick, time)
+        for device, count in counts.items():
+            dev = self.devs[device]
+            if dev.seq + count - dev.ack > self.retain:
+                raise ValueError('archive_full')
+        return planned
+
+    def frame_capture(self, members, pause_flag=None):
+        """Assign seqs and commit one whole frame atomically.
+
+        Returns ``(frame_id, rows)`` where each row is
+        ``[device, seq, tick, time, generation]``.  The caller guarantees that
+        :meth:`frame_plan` succeeded; this method plans against throwaway clock
+        copies first so no probe is touched if anything is refused.
+        """
+        planned = {}
+        steps = []
+        for device, tick in members:
+            clock = planned.get(device)
+            if clock is None:
+                clock = Clock.from_state(self.devs[device].clock.to_state())
+                planned[device] = clock
+            tick, time = clock.plan(tick)
+            clock.commit(tick, time)
+            steps.append((device, tick, time, clock.generation))
+
+        frame_id = self.next_frame
+        next_frame = frame_id + 1
+        records = []
+        out = []
+        for device, tick, time, generation in steps:
+            dev = self.devs[device]
+            dev.clock.commit(tick, time)
+            dev.seq += 1
+            dev.rows.append([dev.seq, tick, time, generation])
+            records.append([device, dev.seq, tick, time, generation])
+            out.append([device, dev.seq, tick, time, generation])
+        self.frames[frame_id] = [[rec[0], rec[1]] for rec in records]
+        self.next_frame = next_frame
+        self._commit_mutation(
+            ['f', frame_id, records, next_frame], after_commit_flag=pause_flag)
+        return frame_id, out
+
+    def _frame_deliverable(self, members):
+        for device, seq in members:
+            if self.devs[device].ack < seq - 1:
+                return False
+        return True
+
+    def frame_next(self):
+        for frame_id in sorted(self.frames):
+            members = self.frames[frame_id]
+            if not self._frame_deliverable(members):
+                continue
+            rows = []
+            for device, seq in members:
+                for row in self.devs[device].rows:
+                    if row[0] == seq:
+                        rows.append([device, seq, row[1], row[2], row[3]])
+                        break
+            return {'frame': frame_id, 'rows': rows}
+        return {'frame': None}
+
+    def frame_ack(self, message):
+        frame_id = message.get('frame')
+        if type(frame_id) is not int or frame_id < 1:
+            raise ValueError('invalid frame number')
+        members = self.frames.get(frame_id)
+        if members is None:
+            raise ValueError('unknown or already acknowledged frame')
+        if not self._frame_deliverable(members):
+            raise ValueError('frame is not yet deliverable')
+        acks = {}
+        for device, seq in members:
+            dev = self.devs[device]
+            dev.ack = max(dev.ack, seq)
+            acks[device] = dev.ack
+            self._compact(dev)
+        self.frames.pop(frame_id, None)
+        self._commit_mutation(
+            ['k', frame_id, acks],
+            pause_flag=message.get('_pause'), pause_point='before_commit')
+        return {'acked': True}
 
 
 class Registry:
@@ -659,6 +944,24 @@ class Registry:
                 manager.current = window
             self.pairs = manager
 
+    def _frame_members(self, samples):
+        """Validate the ``samples`` payload into ordered ``(device, tick)``."""
+        if not isinstance(samples, list) or not 2 <= len(samples) <= MAX_FRAME_MEMBERS:
+            raise ValueError('frame_capture requires samples as 2 to 8 [device, tick] pairs')
+        members = []
+        seen = set()
+        for sample in samples:
+            if (not isinstance(sample, (list, tuple)) or len(sample) != 2):
+                raise ValueError('each frame sample must be [device, tick]')
+            device, tick = sample
+            if type(device) is not str or device not in self.clocks:
+                raise ValueError('unknown device in frame_capture')
+            if device in seen:
+                raise ValueError('frame_capture devices must be distinct')
+            seen.add(device)
+            members.append((device, tick))
+        return members
+
     def apply(self, message):
         if not isinstance(message, dict):
             raise ValueError('expected request object')
@@ -667,6 +970,23 @@ class Registry:
             return self.pairs.open(message, self)
         if op == 'pair_finish':
             return self.pairs.finish(message, self)
+
+        if op in ('frame_capture', 'frame_next', 'frame_ack'):
+            if self.journal is None:
+                raise ValueError('frame operations require --journal')
+            with self.lock:
+                journal = self.journal
+                if op == 'frame_next':
+                    return journal.frame_next()
+                if op == 'frame_ack':
+                    return journal.frame_ack(message)
+                members = self._frame_members(message.get('samples'))
+                journal.frame_plan(members)  # non-mutating legality + quota check
+                # Commit the whole frame durably before replying (may pause at
+                # after_commit under the fault fixture).
+                frame_id, rows = journal.frame_capture(
+                    members, pause_flag=message.get('_pause'))
+                return {'frame': frame_id, 'rows': rows}
 
         device = message.get('device')
         if not isinstance(device, str) or device not in self.clocks:
@@ -733,7 +1053,7 @@ class Registry:
                 result = clock.reload(message.get('expected'), message.get('anchors'))
                 if self.journal is not None:
                     # Persist the new affine mapping and generation code.
-                    self.journal.persist()
+                    self.journal.record_reload(device, clock)
                 return result
 
             raise ValueError('unknown operation')
