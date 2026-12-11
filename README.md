@@ -51,6 +51,62 @@ window id replies `error`. A settled window is closed, but the same window id
 can be re-queried for the identical result until the next successful
 `pair_open`.
 
+## Atomic binary burst upload (`burst_open`)
+
+Besides the line-JSON `capture` path, the plain in-process startup
+(`python3 -B clock.py [--port P] devices...`, no `--journal`/`--handoff`)
+accepts one atomic batch of readings on an existing JSON connection.  The
+recorder first sends a normal JSON line:
+
+```json
+{"op":"burst_open","device":"left","expected":0,"first":20,"count":3}
+```
+
+`device` and `first` obey the same registered-probe and integer-coordinate
+(`0 <= first < 2^50`) rules as `capture`; `expected` is the current
+calibration generation; `count` is an integer in `[1, 1048577]`.  The
+server claims the process-wide single upload slot and replies
+`{"status":"ready"}`.  A malformed header, an already-stale `expected`, or an
+occupied upload slot replies `{"error":...}` and the connection stays on
+line-JSON.
+
+After `ready`, the recorder sends exactly `4*count` raw bytes on the same
+connection: `count-1` big-endian unsigned 32-bit **positive** deltas, each
+relative to the previous tick (the first tick is `first`), followed by one
+big-endian u32 CRC-32 equal to Python `zlib.crc32` over the concatenated
+delta bytes.  For `count == 1` there are no delta bytes and the CRC word is
+`0`.  The server reads the block without touching clocks or windows, verifies
+the CRC and reconstructs the ticks; a CRC mismatch, a zero delta, or a
+reconstructed tick outside `[0, 2^50)` terminates the upload with
+`{"error":"bad_block"}`.  If the peer disconnects before the full block is
+read, nothing is confirmed and the slot is freed.  After the terminal JSON
+line the connection is immediately back in line-JSON mode, so a JSON request
+pipelined right after the CRC is processed normally.
+
+Only once the whole block is valid does the server confirm the batch
+atomically under the registry lock, in order and at one instant, applying
+the exact `capture` mapping and progress rules to every reading, including
+pair-window sample collection and cross-tail (`crossed`) advancement.  The
+error precedence is `bad_block` > `stale_generation` (the generation may have
+moved via a JSON `reload` on another connection while the block was
+streaming) > `capture_conflict` (the first tick or any mapped unified time
+does not advance the current progress) > `window_full` (the active window's
+side cannot hold every in-window reading, capped at 4096).  Every failure
+rolls the speculative application back completely: clock progress,
+cross-window flags and window sample counts are unchanged.  Success replies
+
+```json
+{"count":3,"last_tick":23,"last_time":23,"generation":0,
+ "sha256":"<hex SHA-256 of every unified time as a big-endian u64, concatenated in order>"}
+```
+
+The binary path streams and hashes the block in bounded buffers (the maximum
+4 MiB block adds only a few MiB of resident memory) and holds the registry
+lock for the tight confirmation loop, so ordinary JSON probes and the
+experimenter's connections keep their latency while a maximum block is
+uploaded.  The journal/archive and online-handoff modes keep their existing
+protocols; `burst_open` is specific to the plain startup mode described here.
+
 ## Persistent journal and resumable archive handoff
 
 Starting with `--journal DIR --retain N` enables durable collection for 1 to

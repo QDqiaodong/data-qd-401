@@ -1,17 +1,22 @@
 """Live calibration of capture timestamps on existing TCP sessions.
 
-The server keeps the original ``capture``/``reload`` line-JSON protocol and
-the in-process ``pair_open``/``pair_finish`` dual-probe window.  When started
-with ``--journal DIR --retain N`` it additionally persists every successful
-capture as a per-probe contiguous ``seq`` row ``[seq, tick, time,
-generation]`` together with the calibration progress, and exposes a resumable
-archive handoff (``export_open``/``export_read``/``export_ack``/
-``export_close``) whose tickets, cursors and acknowledgement watermarks
-survive restart.
+The server keeps the original ``capture``/``reload`` line-JSON protocol
+and the in-process ``pair_open``/``pair_finish`` dual-probe window.  Plain
+startup additionally accepts an atomic binary ``burst_open`` upload: a JSON
+header (device, expected generation, first tick, count) is followed by
+count-1 big-endian u32 positive deltas and a u32 CRC-32, and the whole block
+is confirmed in order as one atomic batch with a SHA-256 digest of its unified
+times.  When started with ``--journal DIR --retain N`` it additionally
+persists every successful capture as a per-probe contiguous ``seq`` row
+``[seq, tick, time, generation]`` together with the calibration progress, and
+exposes a resumable archive handoff (``export_open``/``export_read``/
+``export_ack``/``export_close``) whose tickets, cursors and acknowledgement
+watermarks survive restart.
 """
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -23,6 +28,7 @@ import struct
 import subprocess
 import sys
 import time
+import zlib
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -35,6 +41,14 @@ MAX_JOURNAL_DEVICES = 8
 MAX_RETAIN = 512
 MAX_READ_LIMIT = 64
 MAX_FRAME_MEMBERS = 8
+
+# A burst block carries ``count`` readings: the header gives the first tick and
+# the body holds ``count - 1`` positive u32 deltas followed by one u32 CRC-32,
+# so the binary payload after the JSON header is exactly ``4 * count`` bytes.
+MIN_BURST_COUNT = 1
+MAX_BURST_COUNT = (1 << 20) + 1  # 1,048,577
+# Number of u64 unified times packed into one reusable SHA-256 update buffer.
+BURST_HASH_CHUNK = 8192
 
 # The original TCP reader uses ``readline(2049)`` and rejects a line whose
 # total length (including the trailing newline) exceeds 2048 bytes.  The handoff
@@ -75,6 +89,85 @@ def coordinate(value):
     if type(value) is not int or not 0 <= value < LIMIT:
         raise ValueError('invalid clock coordinate')
     return value
+
+
+class BurstSlot:
+    """Global single-upload quota for ``burst_open`` sessions.
+
+    A slot is claimed only after a header has passed validation and is held
+    from the ``ready`` reply until the terminal batch result has been written
+    (or the connection dies / the block is incomplete).  Check-and-set is
+    atomic so two concurrent ``burst_open`` requests cannot both win.
+    """
+
+    def __init__(self):
+        self._lock = Lock()
+        self._busy = False
+
+    def try_acquire(self):
+        with self._lock:
+            if self._busy:
+                return False
+            self._busy = True
+            return True
+
+    def release(self):
+        with self._lock:
+            self._busy = False
+
+
+class _BurstConflict(Exception):
+    """A reconstructed reading conflicts with current clock progress."""
+
+
+class _BurstWindowFull(Exception):
+    """The pairing window cannot hold every in-window reading of the batch."""
+
+
+def burst_mapped_time(clock, tick):
+    """Exact ``int(clock.rate * tick + clock.offset)`` (trunc toward zero).
+
+    The burst hot path evaluates up to a million samples while holding the
+    registry lock; the rational identity below avoids constructing and
+    reducing a fresh :class:`Fraction` per sample while returning the very
+    same integer the original ``capture`` mapping would produce.
+    """
+    rate = clock.rate
+    offset = clock.offset
+    numerator = (rate.numerator * offset.denominator * tick
+                 + offset.numerator * rate.denominator)
+    denominator = rate.denominator * offset.denominator
+    if numerator >= 0:
+        return numerator // denominator
+    return -((-numerator) // denominator)
+
+
+def validate_burst_block(block, count, first):
+    """Validate the raw binary block before any state is touched.
+
+    Returns the exact error code (``'bad_block'``) when the CRC does not
+    match, any delta is zero, or a reconstructed tick leaves the coordinate
+    range; otherwise ``None``.  The scan is streaming over a memoryview so
+    the multi-megabyte payload is never copied into per-sample Python
+    objects.
+    """
+    delta_count = count - 1
+    delta_bytes = 4 * delta_count
+    if len(block) != 4 * count or delta_bytes > len(block):
+        return 'bad_block'
+    view = memoryview(block)
+    delta_view = view[:delta_bytes]
+    (crc_received,) = struct.unpack('>I', view[delta_bytes:delta_bytes + 4])
+    if (zlib.crc32(delta_view) & 0xffffffff) != crc_received:
+        return 'bad_block'
+    tick = first
+    for (delta,) in struct.iter_unpack('>I', delta_view):
+        if delta == 0:
+            return 'bad_block'
+        tick += delta
+        if tick >= LIMIT:  # ``first`` is already >= 0 and deltas are positive
+            return 'bad_block'
+    return None
 
 
 @dataclass
@@ -882,6 +975,8 @@ class Registry:
             self.clocks = {name: Clock() for name in devices}
         self.lock = Lock()
         self.pairs = PairManager()
+        # Exactly one binary burst upload may be in flight process-wide.
+        self.burst_slot = BurstSlot()
         # Optional pause hook used by the handoff candidate's trial run.  It is
         # invoked after a legal capture has mutated clock/window state and the
         # reply has been computed but before the reply reaches the probe.
@@ -961,6 +1056,170 @@ class Registry:
             seen.add(device)
             members.append((device, tick))
         return members
+
+    # ---- binary burst upload -------------------------------------------
+
+    def validate_burst_header(self, message):
+        """Validate a ``burst_open`` JSON header.
+
+        Returns ``(device, expected, first, count)``.  Raises ``ValueError``
+        for a malformed header (unknown probe, wrong types, coordinates or
+        count outside the agreed range).  A generation mismatch is reported
+        by the caller as ``stale_generation`` before the slot is claimed.
+        """
+        if not isinstance(message, dict):
+            raise ValueError('burst_open requires a JSON object')
+        device = message.get('device')
+        if type(device) is not str or device not in self.clocks:
+            raise ValueError('unknown device in burst_open')
+        expected = message.get('expected')
+        if type(expected) is not int:
+            raise ValueError('expected calibration generation must be an integer')
+        first = coordinate(message.get('first'))
+        count = message.get('count')
+        if type(count) is not int or not MIN_BURST_COUNT <= count <= MAX_BURST_COUNT:
+            raise ValueError(
+                f'count must be an integer in [{MIN_BURST_COUNT}, {MAX_BURST_COUNT}]')
+        return device, expected, first, count
+
+    def confirm_burst(self, device, expected, first, count, block):
+        """Atomically confirm a fully received, block-validated burst.
+
+        The whole batch is applied in request order under the registry lock,
+        exactly as if the recorder had sent ``count`` ordinary ``capture``
+        requests at one instant: the current affine mapping and progress are
+        used, in-window samples are appended to the active pair window and
+        cross-tail state advances.  Any refusal rolls the speculative
+        application back completely, so a failed batch leaves clock
+        progress, cross-window flags and window sample counts untouched.
+
+        The hot loop is inlined and works on local coefficients because a
+        maximum block has over a million readings and the lock is shared with
+        every concurrent JSON capture; the block-level scan already proved
+        the CRC, positive deltas and coordinate range, so the loop only
+        repeats the progress/time/window rules of a single ``capture``.
+        """
+        with self.lock:
+            clock = self.clocks[device]
+            # Priority after bad_block: a generation that moved while the
+            # block was streaming invalidates the whole batch.
+            if type(expected) is not int or expected != clock.generation:
+                return {'error': 'stale_generation'}
+
+            window = self.pairs.current
+            side = -1
+            if window is not None and window.state in ('open', 'computing'):
+                if device == window.left:
+                    side = 0
+                elif device == window.right:
+                    side = 1
+
+            samples = window.samples[side] if side >= 0 else None
+            saved_sample_len = len(samples) if samples is not None else 0
+            saved_crossed = list(window.crossed) if window is not None else None
+            saved_last_tick = clock.last_tick
+            saved_last_time = clock.last_time
+
+            rate = clock.rate
+            offset = clock.offset
+            num_rate = rate.numerator
+            den_rate = rate.denominator
+            num_off = offset.numerator
+            den_off = offset.denominator
+            rational_den = den_rate * den_off
+            generation = clock.generation
+            window_end = window.end if window is not None else 0
+            max_samples = MAX_WINDOW_SAMPLES
+            coordinate_limit = LIMIT
+
+            hasher = hashlib.sha256()
+            # Hash the u64 times in fixed-size chunks so the million-pack
+            # path never allocates a fresh bytes object per reading and the
+            # digest buffer stays bounded (64 KiB).
+            hash_chunk = bytearray(8 * BURST_HASH_CHUNK)
+            pack_into = struct.pack_into
+            chunk_pos = 0
+
+            view = memoryview(block)
+            delta_view = view[:4 * (count - 1)]
+            tick = first
+            last_tick = clock.last_tick
+            last_time = clock.last_time
+
+            def rollback():
+                clock.last_tick = saved_last_tick
+                clock.last_time = saved_last_time
+                if samples is not None and len(samples) > saved_sample_len:
+                    del samples[saved_sample_len:]
+                if window is not None and saved_crossed is not None:
+                    window.crossed[:] = saved_crossed
+
+            try:
+                # First reading (the header tick); the remaining readings are
+                # reconstructed from the streamed deltas below.
+                if tick <= last_tick:
+                    raise _BurstConflict
+                numerator = (num_rate * den_off * tick
+                             + num_off * den_rate)
+                mapped = (numerator // rational_den if numerator >= 0
+                          else -((-numerator) // rational_den))
+                if not last_time < mapped < coordinate_limit:
+                    raise _BurstConflict
+                in_page = side >= 0 and mapped <= window_end
+                if in_page and len(samples) >= max_samples:
+                    raise _BurstWindowFull
+                last_tick, last_time = tick, mapped
+                pack_into('>Q', hash_chunk, 8 * chunk_pos, mapped)
+                chunk_pos += 1
+                if chunk_pos == BURST_HASH_CHUNK:
+                    hasher.update(hash_chunk)
+                    chunk_pos = 0
+                if in_page:
+                    samples.append([tick, mapped, generation])
+                elif side >= 0 and mapped > window_end:
+                    window.crossed[side] = True
+
+                for (delta,) in struct.iter_unpack('>I', delta_view):
+                    tick += delta
+                    if tick <= last_tick:
+                        raise _BurstConflict
+                    numerator = (num_rate * den_off * tick
+                                 + num_off * den_rate)
+                    mapped = (numerator // rational_den if numerator >= 0
+                              else -((-numerator) // rational_den))
+                    if not last_time < mapped < coordinate_limit:
+                        raise _BurstConflict
+                    in_page = side >= 0 and mapped <= window_end
+                    if in_page and len(samples) >= max_samples:
+                        raise _BurstWindowFull
+                    last_tick, last_time = tick, mapped
+                    pack_into('>Q', hash_chunk, 8 * chunk_pos, mapped)
+                    chunk_pos += 1
+                    if chunk_pos == BURST_HASH_CHUNK:
+                        hasher.update(hash_chunk)
+                        chunk_pos = 0
+                    if in_page:
+                        samples.append([tick, mapped, generation])
+                    elif side >= 0 and mapped > window_end:
+                        window.crossed[side] = True
+            except _BurstConflict:
+                rollback()
+                return {'error': 'capture_conflict'}
+            except _BurstWindowFull:
+                rollback()
+                return {'error': 'window_full'}
+
+            if chunk_pos:
+                hasher.update(hash_chunk[:8 * chunk_pos])
+            clock.last_tick = last_tick
+            clock.last_time = last_time
+            return {
+                'count': count,
+                'last_tick': last_tick,
+                'last_time': last_time,
+                'generation': generation,
+                'sha256': hasher.hexdigest(),
+            }
 
     def apply(self, message):
         if not isinstance(message, dict):
@@ -1066,10 +1325,106 @@ class Connection(socketserver.StreamRequestHandler):
                 self.reply({'error': 'invalid request size'})
                 break
             try:
-                result = self.server.registry.apply(json.loads(line))
+                message = json.loads(line)
+                if isinstance(message, dict) and message.get('op') == 'burst_open':
+                    # The burst handler owns the connection until its terminal
+                    # JSON line; it returns False only when the TCP session is
+                    # gone and the outer loop must stop.
+                    if not self.handle_burst(message):
+                        break
+                    continue
+                result = self.server.registry.apply(message)
             except (ValueError, RecursionError) as error:
                 result = {'error': str(error)}
-            self.reply(result)
+            try:
+                self.reply(result)
+            except OSError:
+                break
+
+    def handle_burst(self, message):
+        """Run one ``burst_open`` -> ready -> binary block -> JSON result.
+
+        The connection stays on the line-JSON protocol for every header
+        rejection and every terminal block result, so a JSON request pipelined
+        immediately after the CRC is read by the normal loop afterwards.
+        Returns ``True`` when the JSON loop may continue and ``False`` when
+        the connection must be closed.
+        """
+        registry = self.server.registry
+
+        # Burst is defined for the in-process (journal-free) normal startup
+        # mode; the persistent archive has its own atomic whole-frame path.
+        if registry.journal is not None:
+            self._reply_burst({'error': 'burst requires plain startup mode'})
+            return True
+
+        try:
+            device, expected, first, count = registry.validate_burst_header(message)
+        except ValueError as error:
+            self._reply_burst({'error': str(error)})
+            return True
+
+        clock = registry.clocks[device]
+        if expected != clock.generation:
+            # The code was already stale before any binary byte arrived.
+            self._reply_burst({'error': 'stale_generation'})
+            return True
+
+        slot = registry.burst_slot
+        if not slot.try_acquire():
+            self._reply_burst({'error': 'burst upload already in progress'})
+            return True
+
+        try:
+            try:
+                self._reply_burst({'status': 'ready'})
+            except OSError:
+                return False
+
+            # Exactly 4*count bytes: count-1 u32 deltas plus the u32 CRC.
+            try:
+                block = self._read_exact(4 * count)
+            except (OSError, EOFError):
+                # Peer went away before the full block: confirm nothing and
+                # let the finally block free the upload quota.
+                return False
+
+            error = validate_burst_block(block, count, first)
+            if error is not None:
+                self._reply_burst({'error': error})
+                return True
+
+            result = registry.confirm_burst(
+                device, expected, first, count, block)
+            self._reply_burst(result)
+            return True
+        except OSError:
+            return False
+        finally:
+            slot.release()
+
+    def _read_exact(self, size):
+        """Read exactly ``size`` bytes from the buffered request stream.
+
+        Fills a single bytearray via ``readinto`` so a maximum block (~4 MiB)
+        never creates a list of chunks or a duplicated join buffer.  Raises
+        ``EOFError`` on a clean short read and lets ``OSError`` propagate.
+        """
+        block = bytearray(size)
+        view = memoryview(block)
+        position = 0
+        while position < size:
+            read = self.rfile.readinto(view[position:])
+            if not read:
+                raise EOFError('short burst block')
+            position += read
+        return block
+
+    def _reply_burst(self, result):
+        # Keep write failures visible to the caller (handle_burst catches them
+        # and tears the dead session down); reply() uses the unbuffered
+        # socket writer, so the line is emitted atomically.
+        self.wfile.write(json.dumps(result).encode() + b'\n')
 
     def reply(self, result):
         self.wfile.write(json.dumps(result).encode() + b'\n')
