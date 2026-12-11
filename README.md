@@ -135,6 +135,30 @@ refused with `{"error":"archive_full"}` and does not advance tick, time or
 seq; duplicate/non-advancing ticks keep their existing refusal, and the
 capture success receipt stays `{"time":...,"generation":...}`.
 
+### Per-probe calibration publication
+
+A legal journal-mode `reload` is published in two phases.  Its mapping and
+generation are first durably *prepared* (an fsynced append-only record)
+without becoming effective, then *published* after another durable record.
+The preparation for one probe never blocks sampling on the others: while
+it is in flight, and until it is published, that probe is pending, and every
+well-formed `capture`, `frame_capture` or further `reload` that involves it
+replies `{"error":"calibration_pending"}`.  This check precedes the tick,
+window-sample, archive-quota and generation checks, so a refused request
+leaves no sample, quota slot, frame number or calibration change behind; a
+`frame_capture` naming a pending probe confirms none of its other members.
+`capture` and `reload` on unrelated probes keep their own progress and quota
+behavior, and a successful reload receipt (`{"generation":n}`) is still
+verifiable after a restart.  After publication the next legal reading on the
+probe uses the new generation and mapping while already-confirmed readings
+keep their values.
+
+A crash after preparation but before publication discards the preparation:
+the prepared record is ignored on replay, so restart restores the previously
+published mapping, generation and progress for that probe and clears the
+pending state.  Ordinary startup (no `--journal`) keeps the original
+in-process `reload` behavior.
+
 ### Whole-frame collection
 
 One hardware trigger produces readings from several probes.  Journal mode
@@ -194,11 +218,18 @@ their existing behavior.
 stdout, flushes and blocks inside the durable commit before the
 acknowledgement is published; a `capture` or `frame_capture` with
 `"_pause":"after_commit"` does the same after the record and progress are
-committed but before the reply.  A parent can then send `SIGKILL` and restart
-with the same directory: the interrupted acknowledgement is discarded while
-the committed capture (or whole frame) is recovered, a killed `frame_ack`
-leaves the frame claimable intact, and re-sending the same frame samples is
-refused so no new rows appear.
+committed but before the reply.  A journal-mode `reload` with
+`"_pause":"before_commit"` emits `CLOCK_PAUSED` once its calibration content
+is durably prepared but not yet effective, and blocks only that calibration;
+other probes keep confirming readings meanwhile.  A parent can then send
+`SIGKILL` and restart with the same directory: the interrupted
+acknowledgement is discarded while the committed capture (or whole frame) is
+recovered, a killed `frame_ack` leaves the frame claimable intact, and
+re-sending the same frame samples is refused so no new rows appear.  A killed
+pending reload is likewise discarded: the probe's earlier mapping,
+generation and progress survive, the pending state is cleared, a reading that
+waited behind it can be retried, and another probe's already-confirmed ticks
+are still refused when re-reported.
 
 All archive operations carry `device`; every operation except
 `export_open` also carries the ticket number `export`.

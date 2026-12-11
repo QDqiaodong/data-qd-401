@@ -32,7 +32,7 @@ import zlib
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Event, Lock, RLock, Thread
 
 LIMIT = 1 << 50
 MAX_WINDOW_SAMPLES = 4096
@@ -196,7 +196,13 @@ class Clock:
         self.commit(tick, time)
         return {'time': time, 'generation': self.generation}
 
-    def reload(self, expected, anchors):
+    def plan_reload(self, expected, anchors):
+        """Validate a calibration against this clock without mutating it.
+
+        Returns a fresh :class:`Clock` carrying the proposed mapping and
+        generation.  Journal mode prepares that state durably before it is
+        allowed to become effective.
+        """
         if type(expected) is not int or expected != self.generation:
             raise ValueError('stale calibration generation')
         if not isinstance(anchors, list) or len(anchors) != 2 or any(
@@ -211,8 +217,18 @@ class Clock:
         offset = x - rate * a
         if not self.last_time < int(rate * (self.last_tick + 1) + offset) < LIMIT:
             raise ValueError('new calibration would cross the last confirmed timestamp')
-        self.rate, self.offset = rate, offset
-        self.generation += 1
+        return Clock(rate=rate, offset=offset, generation=self.generation + 1,
+                     last_tick=self.last_tick, last_time=self.last_time)
+
+    def apply_state(self, planned):
+        """Become the mapping/generation of ``planned``, keeping live progress."""
+        self.rate = planned.rate
+        self.offset = planned.offset
+        self.generation = planned.generation
+
+    def reload(self, expected, anchors):
+        planned = self.plan_reload(expected, anchors)
+        self.apply_state(planned)
         return {'generation': self.generation}
 
     def to_state(self):
@@ -480,6 +496,17 @@ class Journal:
         self.frames = {}
         self.log_seq = 0
         self.devs = {name: DeviceJournal(name=name) for name in self.devices}
+        # Probes whose calibration is durably prepared but not yet published.
+        # Requests involving them are refused with ``calibration_pending``
+        # without holding up unrelated probes.  The set is in-memory only: a
+        # crash before publication discards the preparation (the ``p`` log
+        # record is ignored on replay), so a restart resumes the last
+        # published mapping and clears the pending state.
+        self.pending = set()
+        # Serializes append-only log numbering and snapshot compaction so a
+        # calibration preparation on one probe never blocks another probe's
+        # capture behind the registry lock.
+        self._lock = RLock()
 
         if self.state_path.exists():
             self._load()
@@ -605,6 +632,12 @@ class Journal:
         elif op == 'r':
             _, name, state = mutation
             self.devs[name].clock = Clock.from_state(state)
+        elif op == 'p':
+            # A durable calibration *preparation* only.  It is intentionally
+            # not applied on replay: a crash after the preparation but before
+            # the publication (:meth:`publish_reload`) leaves the previously
+            # confirmed mapping, generation and progress intact.
+            pass
         elif op == 'o':
             _, name, ticket_id, after, last, next_ticket = mutation
             self.devs[name].ticket = {'id': ticket_id, 'after': after, 'last': last}
@@ -648,18 +681,19 @@ class Journal:
         append-only log (whose records are all included in this snapshot) is
         truncated.
         """
-        payload = json.dumps(self.serialize(), separators=(',', ':')).encode('utf-8')
-        fd = os.open(str(self.tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-        try:
-            self._write_all(fd, payload)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        if pre_replace is not None:
-            pre_replace()
-        os.replace(str(self.tmp_path), str(self.state_path))
-        self._fsync_directory()
-        self._truncate_log()
+        with self._lock:
+            payload = json.dumps(self.serialize(), separators=(',', ':')).encode('utf-8')
+            fd = os.open(str(self.tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                self._write_all(fd, payload)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if pre_replace is not None:
+                pre_replace()
+            os.replace(str(self.tmp_path), str(self.state_path))
+            self._fsync_directory()
+            self._truncate_log()
 
     @staticmethod
     def _write_all(fd, payload):
@@ -682,34 +716,42 @@ class Journal:
         self._fsync_directory()
 
     def _commit_mutation(self, mutation, pause_flag=None, pause_point=None,
-                         after_commit_flag=None):
+                         after_commit_flag=None, compact=True):
         """Append a mutation and durably publish it.
 
         The pending line is written first; ``pause_point`` is the exact
         not-yet-published fault window.  Only after the commit line is fsynced
         does the mutation become effective.  ``after_commit_flag`` pauses
         after that durability point but before the caller sends its reply.
+
+        The journal lock serializes log numbering across callers that do not
+        share the registry lock (a calibration preparation on one probe runs
+        without it so other probes keep sampling).  ``compact=False`` lets
+        such a caller append without rewriting a snapshot that other live
+        descriptors may be mutating; the next regular commit folds the log.
         """
-        number = self.log_seq + 1
-        pending = (json.dumps({'n': number, 'm': mutation}, separators=(',', ':'))
-                   + '\n').encode('utf-8')
-        commit = (json.dumps({'n': number, 'c': 1}, separators=(',', ':'))
-                  + '\n').encode('utf-8')
-        fd = os.open(str(self.log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            self._write_all(fd, pending)
-            if pause_point is not None:
-                fault_hook(pause_flag, pause_point)
-            self._write_all(fd, commit)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        self.log_seq = number
-        if after_commit_flag is not None:
-            # Durable (fsynced) but the success reply is not out yet; a SIGKILL
-            # here must leave the mutation recovered on restart.
-            fault_hook(after_commit_flag, 'after_commit')
-        self._maybe_compact()
+        with self._lock:
+            number = self.log_seq + 1
+            pending = (json.dumps({'n': number, 'm': mutation}, separators=(',', ':'))
+                       + '\n').encode('utf-8')
+            commit = (json.dumps({'n': number, 'c': 1}, separators=(',', ':'))
+                      + '\n').encode('utf-8')
+            fd = os.open(str(self.log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                self._write_all(fd, pending)
+                if pause_point is not None:
+                    fault_hook(pause_flag, pause_point)
+                self._write_all(fd, commit)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            self.log_seq = number
+            if after_commit_flag is not None:
+                # Durable (fsynced) but the success reply is not out yet; a SIGKILL
+                # here must leave the mutation recovered on restart.
+                fault_hook(after_commit_flag, 'after_commit')
+            if compact:
+                self._maybe_compact()
 
     def _maybe_compact(self):
         try:
@@ -740,17 +782,40 @@ class Journal:
 
     def record_capture(self, device, tick, time, generation, pause_flag):
         """Assign the next per-probe seq, store the row and commit durably."""
-        dev = self.devs[device]
-        dev.seq += 1
-        row = [dev.seq, tick, time, generation]
-        dev.rows.append(row)
-        self._commit_mutation(
-            ['c', device, dev.seq, tick, time, generation],
-            after_commit_flag=pause_flag)
-        return row
+        with self._lock:
+            dev = self.devs[device]
+            dev.seq += 1
+            row = [dev.seq, tick, time, generation]
+            dev.rows.append(row)
+            self._commit_mutation(
+                ['c', device, dev.seq, tick, time, generation],
+                after_commit_flag=pause_flag)
+            return row
+
+    def begin_reload(self, device, planned, pause_flag):
+        """Durably prepare a calibration without making it effective.
+
+        Appends and fsyncs a ``p`` record carrying the exact planned
+        mapping/generation.  The probe keeps running its published mapping;
+        after a crash the preparation is ignored on replay (see
+        :meth:`_apply_mutation`) so the previous state is restored.  The
+        optional fault hook fires only after the preparation is durable, with
+        no journal or registry lock held, so a concurrent capture on an
+        unrelated probe is never blocked by the crash-injection pause.
+        """
+        self._commit_mutation(['p', device, planned.to_state()], compact=False)
+        if pause_flag is not None:
+            fault_hook(pause_flag, 'before_commit')
+
+    def publish_reload(self, device, planned):
+        """Make a durably prepared calibration effective and clear pending."""
+        # The prepared record is already durable; the published ``r`` record
+        # makes the new mapping the recovered state on restart.
+        self._commit_mutation(['r', device, planned.to_state()])
 
     def record_reload(self, device, clock):
-        self._commit_mutation(['r', device, clock.to_state()])
+        with self._lock:
+            self._commit_mutation(['r', device, clock.to_state()])
 
     def persist(self):
         self.save()
@@ -1240,6 +1305,12 @@ class Registry:
                 if op == 'frame_ack':
                     return journal.frame_ack(message)
                 members = self._frame_members(message.get('samples'))
+                # A pending calibration on any member refuses the whole frame
+                # before progress, quota or generation checks; no member is
+                # confirmed on its own.
+                pending = journal.pending
+                if pending and any(name in pending for name, _tick in members):
+                    return {'error': 'calibration_pending'}
                 journal.frame_plan(members)  # non-mutating legality + quota check
                 # Commit the whole frame durably before replying (may pause at
                 # after_commit under the fault fixture).
@@ -1263,9 +1334,19 @@ class Registry:
                     return journal.export_ack(device, message)
                 return journal.export_close(device, message)
 
+        if op == 'reload' and self.journal is not None:
+            # Journal mode persists the calibration in two phases so the
+            # durable write only blocks this probe, never unrelated captures.
+            return self._journal_reload(device, message)
+
         with self.lock:
             clock = self.clocks[device]
             if op == 'capture':
+                if self.journal is not None and device in self.journal.pending:
+                    # A calibration for this probe is prepared but not yet
+                    # published: refuse before progress/quota checks and leave
+                    # no sample, quota slot or frame number behind.
+                    return {'error': 'calibration_pending'}
                 # plan() is non-mutating: duplicate/non-advancing ticks and
                 # bad coordinates are refused before any state changes.
                 tick, time = clock.plan(message.get('tick'))
@@ -1310,12 +1391,62 @@ class Registry:
 
             if op == 'reload':
                 result = clock.reload(message.get('expected'), message.get('anchors'))
-                if self.journal is not None:
-                    # Persist the new affine mapping and generation code.
-                    self.journal.record_reload(device, clock)
                 return result
 
             raise ValueError('unknown operation')
+
+    def _journal_reload(self, device, message):
+        """Two-phase durable calibration for one probe (journal mode).
+
+        The legality check and the pending marker are taken under the
+        registry lock, the durable preparation (fsynced append plus the
+        optional ``before_commit`` fault pause) runs without it, and the
+        publication takes it again.  Unrelated probes therefore keep their
+        short critical section instead of waiting behind this calibration's
+        disk write.  The pending marker makes every request touching this
+        probe reply ``calibration_pending`` for the whole window.
+        """
+        journal = self.journal
+        pending = journal.pending
+
+        def refuse_if_pending():
+            if device in pending:
+                return {'error': 'calibration_pending'}
+            return None
+
+        with self.lock:
+            refusal = refuse_if_pending()
+            if refusal is not None:
+                return refusal
+            clock = self.clocks[device]
+            # Validate against the currently published mapping.  A stale or
+            # malformed request leaves no preparation behind.
+            planned = clock.plan_reload(
+                message.get('expected'), message.get('anchors'))
+            # From here until publication this probe is pending.  The marker
+            # is set under the lock before the durable write begins, so no
+            # capture can be confirmed against the old mapping in the gap.
+            pending.add(device)
+
+        # Durable preparation only (this may pause under the fault fixture);
+        # the registry lock is free so unrelated probes keep sampling.
+        try:
+            journal.begin_reload(device, planned, message.get('_pause'))
+        except BaseException:
+            # A failed preparation never became effective; clear the marker so
+            # the probe is not wedged pending forever.
+            with self.lock:
+                pending.discard(device)
+            raise
+
+        with self.lock:
+            # Another request cannot alter this probe while it is pending, so
+            # the prepared plan is still exactly what we validated.
+            clock = self.clocks[device]
+            clock.apply_state(planned)
+            journal.publish_reload(device, planned)
+            pending.discard(device)
+            return {'generation': clock.generation}
 
 
 class Connection(socketserver.StreamRequestHandler):
